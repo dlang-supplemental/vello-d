@@ -7,11 +7,27 @@ use raw_window_handle::{
 };
 #[cfg(target_os = "windows")]
 use raw_window_handle::{Win32WindowHandle, WindowsDisplayHandle};
+use std::collections::HashMap;
 use std::os::raw::c_void;
 use std::ptr;
 #[cfg(unix)]
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+
+fn cached_font_data(font_bytes: *const u8, font_len: usize, font_index: u32) -> FontData {
+    static CACHE: OnceLock<Mutex<HashMap<(usize, usize, u32), FontData>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (font_bytes as usize, font_len, font_index);
+    let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = map.get(&key) {
+        return f.clone();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(font_bytes, font_len) };
+    let blob = Blob::new(Arc::new(bytes.to_vec()));
+    let font = FontData::new(blob, font_index);
+    map.insert(key, font.clone());
+    font
+}
 use vello::kurbo::{Affine, BezPath, Circle, Line, Rect, RoundedRect, Stroke};
 use vello::peniko::{
     Blob, Brush, Color, Fill, FontData, Gradient, ImageAlphaType, ImageBrush, ImageData, ImageFormat,
@@ -766,9 +782,7 @@ pub unsafe extern "C" fn vello_scene_draw_glyphs(
         return;
     }
     let host = &mut *scene;
-    let bytes = std::slice::from_raw_parts(font_bytes, font_len);
-    let blob = Blob::new(Arc::new(bytes.to_vec()));
-    let font = FontData::new(blob, font_index);
+    let font = cached_font_data(font_bytes, font_len, font_index);
     let run = std::slice::from_raw_parts(glyphs, glyph_count);
     let iter = run.iter().map(|g| Glyph {
         id: g.id,
@@ -778,6 +792,7 @@ pub unsafe extern "C" fn vello_scene_draw_glyphs(
     host.scene
         .draw_glyphs(&font)
         .font_size(font_size.max(1.0))
+        .hint(true)
         .transform(host.transform * Affine::translate((tx, ty)))
         .brush(color_rgba(r, g, b, a))
         .draw(Fill::NonZero, iter);
