@@ -1,5 +1,13 @@
 = Changelog
 
+== 2026-12-18 — Image cache, ASCII glyph fast path, Vulkan/DX12 blitter, rounded/gradient/fit C ABI (0.1.5)
+
+- Added `CachedFont` ASCII glyph/advance lookup + scratch buffer on `VelloSceneHost` for zero-alloc text shaping.
+- Added bounded `ImageCache` reusing `peniko::Blob` IDs across frames for Vello GPU texture atlas caching.
+- Upgraded `VelloContext` to prefer Vulkan then DX12 on Windows, `AaSupport::area_only`, parallel shader init threads, `PresentMode::Mailbox`/`AutoNoVsync`, `TextureBlitter`, `SurfaceError::Outdated|Lost` recovery, `vello_context_render_ex`, and `vello_context_capture_rgba`.
+- Added `vello_scene_draw_image_ex` (`stretch`/`contain`/`cover`/`tile`/`tileMirror`/`center`, alpha, quality, rounded-rect fill), rounded-rect strokes & gradients, `vello_scene_stroke_circle`, `vello_scene_push_clip_rounded_rect`, `vello_scene_draw_blurred_rounded_rect`, `vello_scene_path_stroke_ex`, and zero-clone path drawing.
+- Fixed `dub.sdl` `preBuildCommands` to resolve `$PACKAGE_DIR/vello_bridge/Cargo.toml`.
+
 == 2026-08-25 — UTF-8 draw_text / measure_text (0.1.4)
 
 C ABI `vello_scene_draw_text` and `vello_measure_text` shape LTR UTF-8 via skrifa cmap + advances, then record outline glyphs. D wrappers: `Scene.drawText`, `measureText`. Package version `0.1.4`.

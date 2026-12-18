@@ -31,6 +31,15 @@ extern (C) {
 
     void vello_context_free(VelloContext* ctx);
     void vello_context_render(VelloContext* ctx, VelloScene* scene);
+    int vello_context_render_ex(
+        VelloContext* ctx, VelloScene* scene,
+        ubyte r, ubyte g, ubyte b, ubyte a
+    );
+    int vello_context_capture_rgba(
+        VelloContext* ctx, VelloScene* scene,
+        ubyte r, ubyte g, ubyte b, ubyte a,
+        ubyte* outRgba, size_t outLen
+    );
     void vello_context_resize(VelloContext* ctx, uint width, uint height);
 
     VelloScene* vello_scene_new();
@@ -51,8 +60,28 @@ extern (C) {
         VelloScene* scene, double x, double y, double w, double h, double width,
         ubyte r, ubyte g, ubyte b, ubyte a
     );
+    void vello_scene_stroke_rounded_rect(
+        VelloScene* scene, double x, double y, double w, double h, double radius, double width,
+        ubyte r, ubyte g, ubyte b, ubyte a
+    );
+    void vello_scene_fill_gradient_rounded_rect(
+        VelloScene* scene, double x, double y, double w, double h, double radius,
+        double x0, double y0, double x1, double y1,
+        ubyte r0, ubyte g0, ubyte b0, ubyte a0,
+        ubyte r1, ubyte g1, ubyte b1, ubyte a1
+    );
+    void vello_scene_stroke_gradient_rounded_rect(
+        VelloScene* scene, double x, double y, double w, double h, double radius, double width,
+        double x0, double y0, double x1, double y1,
+        ubyte r0, ubyte g0, ubyte b0, ubyte a0,
+        ubyte r1, ubyte g1, ubyte b1, ubyte a1
+    );
     void vello_scene_fill_circle(
         VelloScene* scene, double cx, double cy, double radius,
+        ubyte r, ubyte g, ubyte b, ubyte a
+    );
+    void vello_scene_stroke_circle(
+        VelloScene* scene, double cx, double cy, double radius, double width,
         ubyte r, ubyte g, ubyte b, ubyte a
     );
     void vello_scene_stroke_line(
@@ -73,6 +102,14 @@ extern (C) {
     );
 
     void vello_scene_push_clip_rect(VelloScene* scene, double x, double y, double w, double h);
+    void vello_scene_push_clip_rounded_rect(
+        VelloScene* scene, double x, double y, double w, double h, double radius
+    );
+    void vello_scene_draw_blurred_rounded_rect(
+        VelloScene* scene, double x, double y, double w, double h,
+        double radius, double stdDev,
+        ubyte r, ubyte g, ubyte b, ubyte a
+    );
     void vello_scene_pop_layer(VelloScene* scene);
 
     void vello_scene_path_begin(VelloScene* scene);
@@ -85,11 +122,23 @@ extern (C) {
     void vello_scene_path_close(VelloScene* scene);
     void vello_scene_path_fill(VelloScene* scene, ubyte r, ubyte g, ubyte b, ubyte a);
     void vello_scene_path_stroke(VelloScene* scene, double width, ubyte r, ubyte g, ubyte b, ubyte a);
+    void vello_scene_path_stroke_ex(
+        VelloScene* scene, double width, ubyte cap, ubyte join,
+        ubyte r, ubyte g, ubyte b, ubyte a
+    );
 
     /// RGBA8 unpremultiplied, row-major, `srcW * srcH * 4` bytes.
     void vello_scene_draw_image(
         VelloScene* scene, double x, double y, double dstW, double dstH,
         uint srcW, uint srcH, const(ubyte)* pixels
+    );
+
+    /// Extended image draw with opacity, fit mode (0..5), alignment, tile scale, sampling quality (0..2), and corner radius.
+    void vello_scene_draw_image_ex(
+        VelloScene* scene, double x, double y, double dstW, double dstH,
+        uint srcW, uint srcH, const(ubyte)* pixels,
+        float alpha, ubyte fitMode, float alignX, float alignY,
+        float tileScale, ubyte quality, double radius
     );
 
     struct VelloGlyph {

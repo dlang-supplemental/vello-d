@@ -23,7 +23,7 @@
             "mainSourceFile": "source/threaded_backend.d"
         }
     ],
-    "lflags": ["/LIBPATH:../vello_bridge/target/release"],
+    "lflags": ["/LIBPATH:$PACKAGE_DIR/../vello_bridge/target/release"],
     "libs": [
         "vello_bridge",
         "advapi32",
