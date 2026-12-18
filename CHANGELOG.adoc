@@ -1,5 +1,7 @@
 = Changelog
 
+See also the link:https://dlang-supplemental.github.io/docs/home/changelog/[dlang-supplemental Docs Hub Changelog].
+
 == 2026-12-18 — Image cache, ASCII glyph fast path, Vulkan/DX12 blitter, rounded/gradient/fit C ABI (0.1.5)
 
 - Added `CachedFont` ASCII glyph/advance lookup + scratch buffer on `VelloSceneHost` for zero-alloc text shaping.
