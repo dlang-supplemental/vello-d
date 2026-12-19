@@ -20,11 +20,18 @@ use vello::peniko::{
 };
 use vello::wgpu::util::TextureBlitter;
 use vello::wgpu::{
-    Backends, Buffer, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, Device,
-    DeviceDescriptor, Extent3d, Instance, InstanceDescriptor, MapMode, PollType, PowerPreference,
-    PresentMode, Queue, RequestAdapterOptions, Surface, SurfaceConfiguration, SurfaceError,
-    SurfaceTargetUnsafe, TexelCopyBufferInfo, TexelCopyBufferLayout, Texture, TextureDescriptor,
-    TextureFormat, TextureUsages, TextureView, TextureViewDescriptor,
+    Backends, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
+    BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Buffer,
+    BufferDescriptor, BufferUsages, ColorTargetState, ColorWrites, CommandEncoderDescriptor,
+    Device, DeviceDescriptor, Extent3d, FragmentState, FrontFace, Instance, InstanceDescriptor,
+    LoadOp, MapMode, Operations, Origin3d, PipelineLayoutDescriptor, PollType, PowerPreference,
+    PresentMode, PrimitiveState, PrimitiveTopology, Queue, RenderPassColorAttachment,
+    RenderPassDescriptor, RenderPipeline, RenderPipelineDescriptor, RequestAdapterOptions,
+    ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp, Surface, SurfaceConfiguration,
+    SurfaceError, SurfaceTargetUnsafe, TexelCopyBufferInfo, TexelCopyBufferLayout,
+    TexelCopyTextureInfo, Texture, TextureAspect, TextureDescriptor, TextureDimension,
+    TextureFormat, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor,
+    TextureViewDimension, VertexState,
 };
 use vello::{AaConfig, AaSupport, Glyph, RenderParams, Renderer, RendererOptions, Scene};
 
@@ -33,6 +40,9 @@ struct CachedFont {
     units_per_em: f32,
     ascii_gids: [u32; 128],
     ascii_advances: [f32; 128],
+    bold_location: Vec<skrifa::instance::NormalizedCoord>,
+    bold_coords_i16: Vec<i16>,
+    bold_ascii_advances: [f32; 128],
 }
 
 fn cached_font(font_bytes: *const u8, font_len: usize, font_index: u32) -> Arc<CachedFont> {
@@ -51,6 +61,9 @@ fn cached_font(font_bytes: *const u8, font_len: usize, font_index: u32) -> Arc<C
     let mut units_per_em = 0.0f32;
     let mut ascii_gids = [0u32; 128];
     let mut ascii_advances = [0.0f32; 128];
+    let mut bold_location: Vec<skrifa::instance::NormalizedCoord> = Vec::new();
+    let mut bold_coords_i16: Vec<i16> = Vec::new();
+    let mut bold_ascii_advances = [0.0f32; 128];
 
     if let Ok(font_ref) = skrifa::FontRef::from_index(&owned, font_index) {
         use skrifa::instance::{LocationRef, Size};
@@ -66,6 +79,28 @@ fn cached_font(font_bytes: *const u8, font_len: usize, font_index: u32) -> Arc<C
                     ascii_advances[cp as usize] = metrics.advance_width(gid).unwrap_or(0.0);
                 }
             }
+            bold_ascii_advances = ascii_advances;
+
+            // Detect variable font `wght` axis so bold headings render genuine Bold outlines.
+            let axes = font_ref.axes();
+            if let Some(wght) = axes.get_by_tag(skrifa::Tag::new(b"wght")) {
+                if wght.max_value() >= 550.0 && wght.default_value() < 550.0 {
+                    let target_w = 650.0f32.clamp(wght.min_value(), wght.max_value());
+                    let loc = axes.location([("wght", target_w)]);
+                    if !loc.coords().iter().all(|c| c.to_bits() == 0) {
+                        bold_location = loc.coords().to_vec();
+                        bold_coords_i16 = bold_location.iter().map(|c| c.to_bits()).collect();
+                        let bmetrics = font_ref
+                            .glyph_metrics(Size::unscaled(), LocationRef::new(&bold_location));
+                        for cp in 0u8..128u8 {
+                            if let Some(gid) = charmap.map(cp as char) {
+                                bold_ascii_advances[cp as usize] =
+                                    bmetrics.advance_width(gid).unwrap_or(0.0);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -75,6 +110,9 @@ fn cached_font(font_bytes: *const u8, font_len: usize, font_index: u32) -> Arc<C
         units_per_em,
         ascii_gids,
         ascii_advances,
+        bold_location,
+        bold_coords_i16,
+        bold_ascii_advances,
     });
 
     let mut map = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -137,11 +175,26 @@ impl ImageCache {
             return entry.image.clone();
         }
 
-        let data: Box<[u8]> = slice.to_vec().into_boxed_slice();
+        let mut premul = slice.to_vec();
+        let mut i = 0usize;
+        while i + 3 < premul.len() {
+            let a = premul[i + 3] as u32;
+            if a == 0 {
+                premul[i] = 0;
+                premul[i + 1] = 0;
+                premul[i + 2] = 0;
+            } else if a < 255 {
+                premul[i] = ((premul[i] as u32 * a + 127) / 255) as u8;
+                premul[i + 1] = ((premul[i + 1] as u32 * a + 127) / 255) as u8;
+                premul[i + 2] = ((premul[i + 2] as u32 * a + 127) / 255) as u8;
+            }
+            i += 4;
+        }
+        let data: Box<[u8]> = premul.into_boxed_slice();
         let image = ImageData {
             data: Blob::new(Arc::new(data)),
             format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::Alpha,
+            alpha_type: ImageAlphaType::AlphaPremultiplied,
             width: src_w,
             height: src_h,
         };
@@ -220,19 +273,290 @@ pub enum VelloBackend {
     BrowserWebGpu = 6,
 }
 
+struct GpuImageEntry {
+    image: ImageData,
+    bytes: usize,
+    stamp: u64,
+}
+
+struct GpuImageCache {
+    map: HashMap<u64, GpuImageEntry>,
+    order: VecDeque<(u64, u64)>,
+    total_bytes: usize,
+    next_stamp: u64,
+}
+
+impl GpuImageCache {
+    const MAX_ENTRIES: usize = 128;
+    const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            next_stamp: 1,
+        }
+    }
+
+    fn ensure_uploaded(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        renderer: &mut Renderer,
+        images: &[ImageData],
+    ) {
+        for img in images {
+            let id = img.data.id();
+            let stamp = self.next_stamp;
+            self.next_stamp = self.next_stamp.wrapping_add(1).max(1);
+            if let Some(entry) = self.map.get_mut(&id) {
+                entry.stamp = stamp;
+                self.order.push_back((id, stamp));
+                continue;
+            }
+            if img.width == 0 || img.height == 0 {
+                continue;
+            }
+            let tex = device.create_texture(&TextureDescriptor {
+                label: Some("Vello Cached Image"),
+                size: Extent3d {
+                    width: img.width,
+                    height: img.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: TextureFormat::Rgba8Unorm,
+                usage: TextureUsages::COPY_SRC
+                    | TextureUsages::COPY_DST
+                    | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: Origin3d::ZERO,
+                    aspect: TextureAspect::All,
+                },
+                img.data.as_ref(),
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(img.width * 4),
+                    rows_per_image: Some(img.height),
+                },
+                Extent3d {
+                    width: img.width,
+                    height: img.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            renderer.override_image(
+                img,
+                Some(vello::wgpu::TexelCopyTextureInfoBase {
+                    texture: tex,
+                    mip_level: 0,
+                    origin: Origin3d::ZERO,
+                    aspect: TextureAspect::All,
+                }),
+            );
+            let bytes = img.data.as_ref().len();
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+            self.map.insert(
+                id,
+                GpuImageEntry {
+                    image: img.clone(),
+                    bytes,
+                    stamp,
+                },
+            );
+            self.order.push_back((id, stamp));
+
+            while self.map.len() > Self::MAX_ENTRIES || self.total_bytes > Self::MAX_BYTES {
+                let Some((old_id, old_stamp)) = self.order.pop_front() else {
+                    break;
+                };
+                if let Some(existing) = self.map.get(&old_id) {
+                    if existing.stamp == old_stamp {
+                        if let Some(removed) = self.map.remove(&old_id) {
+                            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                            renderer.override_image(&removed.image, None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear(&mut self, renderer: &mut Renderer) {
+        for (_, entry) in self.map.drain() {
+            renderer.override_image(&entry.image, None);
+        }
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+}
+
+#[inline]
+fn bucket_dim(v: u32, max_dim: u32) -> u32 {
+    let clamped = v.max(1);
+    let rounded = clamped.saturating_add(255) & !255u32;
+    rounded.min(max_dim.max(1)).max(clamped.min(max_dim.max(1)))
+}
+
+const BLIT_SHADER_WGSL: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx << 1u) & 2u);
+    let y = f32(idx & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(src_tex, vec2<i32>(pos.xy), 0);
+}
+"#;
+
+fn create_blit_pipeline(
+    device: &Device,
+    dst_format: TextureFormat,
+) -> (BindGroupLayout, RenderPipeline) {
+    let shader = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("Vello 1:1 Blit Shader"),
+        source: ShaderSource::Wgsl(BLIT_SHADER_WGSL.into()),
+    });
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: Some("Vello 1:1 Blit BGL"),
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Texture {
+                sample_type: TextureSampleType::Float { filterable: false },
+                view_dimension: TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    });
+    let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: Some("Vello 1:1 Blit Layout"),
+        bind_group_layouts: &[&bgl],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+        label: Some("Vello 1:1 Blit Pipeline"),
+        layout: Some(&layout),
+        vertex: VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(ColorTargetState {
+                format: dst_format,
+                blend: None,
+                write_mask: ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: PrimitiveState {
+            topology: PrimitiveTopology::TriangleList,
+            front_face: FrontFace::Ccw,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    (bgl, pipeline)
+}
+
+fn create_blit_bind_group(device: &Device, bgl: &BindGroupLayout, src_view: &TextureView) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("Vello 1:1 Blit BG"),
+        layout: bgl,
+        entries: &[BindGroupEntry {
+            binding: 0,
+            resource: BindingResource::TextureView(src_view),
+        }],
+    })
+}
+
+#[cfg(target_os = "windows")]
+struct Dx12Backbuffer {
+    texture: Texture,
+    view: TextureView,
+}
+
+#[cfg(target_os = "windows")]
+struct Dx12NativePresentation {
+    swap_chain: Option<windows::Win32::Graphics::Dxgi::IDXGISwapChain3>,
+    swap_chain_flags: u32,
+    waitable_handle: Option<windows::Win32::Foundation::HANDLE>,
+    backbuffers: Vec<Dx12Backbuffer>,
+    blit_bgl: BindGroupLayout,
+    blit_pipeline: RenderPipeline,
+    blit_bg: BindGroup,
+    alloc_w: u32,
+    alloc_h: u32,
+    max_dim: u32,
+    last_bg: (u8, u8, u8),
+}
+
+struct WgpuSurfacePresentation {
+    surface: Surface<'static>,
+    config: SurfaceConfiguration,
+    blitter: TextureBlitter,
+    dirty: bool,
+}
+
+enum Presentation {
+    #[cfg(target_os = "windows")]
+    Dx12Native(Dx12NativePresentation),
+    WgpuSurface(WgpuSurfacePresentation),
+}
+
 pub struct VelloContext {
     pub instance: Instance,
-    pub surface: Surface<'static>,
     pub device: Device,
     pub queue: Queue,
     pub renderer: Renderer,
-    pub config: SurfaceConfiguration,
-    pub target_texture: Texture,
-    pub target_view: TextureView,
-    pub blit_view: TextureView,
-    pub blitter: TextureBlitter,
-    pub readback_buf: Option<Buffer>,
-    pub readback_size: u64,
+    win_w: u32,
+    win_h: u32,
+    target_texture: Texture,
+    target_view: TextureView,
+    blit_view: TextureView,
+    presentation: Presentation,
+    gpu_image_cache: GpuImageCache,
+    readback_buf: Option<Buffer>,
+    readback_size: u64,
+}
+
+impl Drop for VelloContext {
+    fn drop(&mut self) {
+        self.gpu_image_cache.clear(&mut self.renderer);
+        let _ = self.device.poll(PollType::wait_indefinitely());
+        #[cfg(target_os = "windows")]
+        if let Presentation::Dx12Native(ref mut dx) = self.presentation {
+            dx.backbuffers.clear();
+            let _ = self.device.poll(PollType::wait_indefinitely());
+            if let Some(h) = dx.waitable_handle.take() {
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(h);
+                }
+            }
+            dx.swap_chain = None;
+        }
+    }
 }
 
 /// Scene plus path builder / current transform / glyph scratch. Opaque to D as `VelloScene`.
@@ -241,6 +565,8 @@ pub struct VelloSceneHost {
     pub path: BezPath,
     pub transform: Affine,
     pub glyph_scratch: Vec<Glyph>,
+    pub used_images: Vec<ImageData>,
+    pub used_image_ids: Vec<u64>,
 }
 
 fn color_rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
@@ -275,6 +601,206 @@ fn select_surface_format(formats: &[TextureFormat]) -> TextureFormat {
     .into_iter()
     .find(|f| formats.contains(f))
     .unwrap_or(formats[0])
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn wrap_dx12_backbuffers(
+    device: &Device,
+    swap_chain: &windows::Win32::Graphics::Dxgi::IDXGISwapChain3,
+    count: u32,
+    width: u32,
+    height: u32,
+) -> Option<Vec<Dx12Backbuffer>> {
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let resource: ID3D12Resource = swap_chain.GetBuffer(i).ok()?;
+        let hal_tex = wgpu_hal_dx12_texture_from_raw(resource, width, height);
+        let desc = TextureDescriptor {
+            label: Some("Vello DX12 Swapchain Buffer"),
+            size: Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Bgra8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        };
+        let texture = device.create_texture_from_hal::<vello::wgpu::hal::api::Dx12>(hal_tex, &desc);
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        out.push(Dx12Backbuffer { texture, view });
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn wgpu_hal_dx12_texture_from_raw(
+    resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    width: u32,
+    height: u32,
+) -> vello::wgpu::hal::dx12::Texture {
+    vello::wgpu::hal::dx12::Device::texture_from_raw(
+        resource,
+        TextureFormat::Bgra8Unorm,
+        TextureDimension::D2,
+        Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        1,
+        1,
+    )
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn try_init_dx12_native_context(
+    hwnd: *mut c_void,
+    width: u32,
+    height: u32,
+) -> Option<VelloContext> {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        IDXGIFactory4, IDXGIFactory5, IDXGISwapChain3, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+        DXGI_MWA_NO_ALT_ENTER, DXGI_MWA_NO_WINDOW_CHANGES, DXGI_RGBA, DXGI_SCALING_NONE,
+        DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    };
+
+    if hwnd.is_null() || width == 0 || height == 0 {
+        return None;
+    }
+
+    let instance = Instance::new(&InstanceDescriptor {
+        backends: Backends::DX12,
+        ..Default::default()
+    });
+    let adapter = pollster::block_on(instance.request_adapter(&RequestAdapterOptions {
+        power_preference: PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .ok()?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
+        label: Some("Vello DX12 Device"),
+        ..Default::default()
+    }))
+    .ok()?;
+
+    let max_dim = device.limits().max_texture_dimension_2d.max(1);
+    let alloc_w = bucket_dim(width, max_dim);
+    let alloc_h = bucket_dim(height, max_dim);
+
+    let factory: IDXGIFactory4 = instance.as_hal::<vello::wgpu::hal::api::Dx12>().map(|inst| {
+        inst.raw_factory4().clone()
+    })?;
+    let raw_queue = device.as_hal::<vello::wgpu::hal::api::Dx12>().map(|dev| {
+        dev.raw_queue().clone()
+    })?;
+
+    let mut allow_tearing = 0i32;
+    if let Ok(factory5) = factory.cast::<IDXGIFactory5>() {
+        let _ = factory5.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&mut allow_tearing as *mut i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+
+    let mut swap_chain_flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+    if allow_tearing != 0 {
+        swap_chain_flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
+    }
+
+    const BUFFER_COUNT: u32 = 3;
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: alloc_w,
+        Height: alloc_h,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Stereo: false.into(),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: BUFFER_COUNT,
+        Scaling: DXGI_SCALING_NONE,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+        Flags: swap_chain_flags,
+    };
+
+    let hwnd_w = HWND(hwnd);
+    let sc1 = factory
+        .CreateSwapChainForHwnd(&raw_queue, hwnd_w, &desc, None, None)
+        .ok()?;
+    let _ = factory.MakeWindowAssociation(
+        hwnd_w,
+        DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER,
+    );
+    let last_bg = (24u8, 24u8, 27u8);
+    let _ = sc1.SetBackgroundColor(&DXGI_RGBA {
+        r: last_bg.0 as f32 / 255.0,
+        g: last_bg.1 as f32 / 255.0,
+        b: last_bg.2 as f32 / 255.0,
+        a: 1.0,
+    });
+    let swap_chain: IDXGISwapChain3 = sc1.cast().ok()?;
+    let _ = swap_chain.SetMaximumFrameLatency(2);
+    let waitable_handle = Some(swap_chain.GetFrameLatencyWaitableObject());
+
+    let backbuffers = wrap_dx12_backbuffers(&device, &swap_chain, BUFFER_COUNT, alloc_w, alloc_h)?;
+    let (target_texture, target_view, blit_view) = create_target(&device, alloc_w, alloc_h, false);
+    let (blit_bgl, blit_pipeline) = create_blit_pipeline(&device, TextureFormat::Bgra8Unorm);
+    let blit_bg = create_blit_bind_group(&device, &blit_bgl, &blit_view);
+
+    let renderer = Renderer::new(
+        &device,
+        RendererOptions {
+            use_cpu: false,
+            antialiasing_support: AaSupport::area_only(),
+            num_init_threads: None,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+
+    Some(VelloContext {
+        instance,
+        device,
+        queue,
+        renderer,
+        win_w: width,
+        win_h: height,
+        target_texture,
+        target_view,
+        blit_view,
+        presentation: Presentation::Dx12Native(Dx12NativePresentation {
+            swap_chain: Some(swap_chain),
+            swap_chain_flags,
+            waitable_handle,
+            backbuffers,
+            blit_bgl,
+            blit_pipeline,
+            blit_bg,
+            alloc_w,
+            alloc_h,
+            max_dim,
+            last_bg,
+        }),
+        gpu_image_cache: GpuImageCache::new(),
+        readback_buf: None,
+        readback_size: 0,
+    })
 }
 
 unsafe fn try_init_context(
@@ -332,7 +858,7 @@ unsafe fn try_init_context(
         present_mode,
         alpha_mode: caps.alpha_modes[0],
         view_formats: vec![],
-        desired_maximum_frame_latency: 1,
+        desired_maximum_frame_latency: 2,
     };
     surface.configure(&device, &config);
 
@@ -351,15 +877,21 @@ unsafe fn try_init_context(
 
     Some(VelloContext {
         instance,
-        surface,
         device,
         queue,
         renderer,
-        config,
+        win_w: width,
+        win_h: height,
         target_texture,
         target_view,
         blit_view,
-        blitter,
+        presentation: Presentation::WgpuSurface(WgpuSurfacePresentation {
+            surface,
+            config,
+            blitter,
+            dirty: false,
+        }),
+        gpu_image_cache: GpuImageCache::new(),
         readback_buf: None,
         readback_size: 0,
     })
@@ -375,8 +907,14 @@ unsafe fn context_from_raw_handles(
     vello_init_logging();
 
     #[cfg(target_os = "windows")]
-    if matches!(backend, VelloBackend::All | VelloBackend::Dx11) {
-        for mask in [Backends::VULKAN, Backends::DX12, Backends::all()] {
+    if matches!(backend, VelloBackend::All | VelloBackend::Dx12 | VelloBackend::Dx11) {
+        if let RawWindowHandle::Win32(win) = rwh {
+            let hwnd_ptr = win.hwnd.get() as *mut c_void;
+            if let Some(ctx) = try_init_dx12_native_context(hwnd_ptr, width, height) {
+                return Box::into_raw(Box::new(ctx));
+            }
+        }
+        for mask in [Backends::DX12, Backends::VULKAN, Backends::all()] {
             if let Some(ctx) = try_init_context(rwh, rdh, width, height, mask) {
                 return Box::into_raw(Box::new(ctx));
             }
@@ -534,6 +1072,101 @@ pub unsafe extern "C" fn vello_context_render(ctx: *mut VelloContext, scene: *mu
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn vello_context_set_background_color(
+    ctx: *mut VelloContext,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    #[cfg(target_os = "windows")]
+    if let Some(ctx) = ctx.as_mut() {
+        if let Presentation::Dx12Native(ref mut dx) = ctx.presentation {
+            if dx.last_bg != (r, g, b) {
+                dx.last_bg = (r, g, b);
+                if let Some(ref sc) = dx.swap_chain {
+                    use windows::Win32::Graphics::Dxgi::DXGI_RGBA;
+                    let _ = sc.SetBackgroundColor(&DXGI_RGBA {
+                        r: r as f32 / 255.0,
+                        g: g as f32 / 255.0,
+                        b: b as f32 / 255.0,
+                        a: 1.0,
+                    });
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (ctx, r, g, b);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn vello_context_trim(ctx: *mut VelloContext) {
+    #[cfg(target_os = "windows")]
+    if let Some(ctx) = ctx.as_mut() {
+        if let Presentation::Dx12Native(ref mut dx) = ctx.presentation {
+            let want_w = bucket_dim(ctx.win_w, dx.max_dim);
+            let want_h = bucket_dim(ctx.win_h, dx.max_dim);
+            if dx.alloc_w > want_w.saturating_add(256) || dx.alloc_h > want_h.saturating_add(256) {
+                let _ = dx_resize_buffers(
+                    &ctx.device,
+                    dx,
+                    &mut ctx.target_texture,
+                    &mut ctx.target_view,
+                    &mut ctx.blit_view,
+                    want_w,
+                    want_h,
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = ctx;
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn dx_resize_buffers(
+    device: &Device,
+    dx: &mut Dx12NativePresentation,
+    target_texture: &mut Texture,
+    target_view: &mut TextureView,
+    blit_view: &mut TextureView,
+    new_alloc_w: u32,
+    new_alloc_h: u32,
+) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG;
+    let Some(ref sc) = dx.swap_chain else {
+        return false;
+    };
+    dx.backbuffers.clear();
+    let _ = device.poll(PollType::wait_indefinitely());
+    if sc
+        .ResizeBuffers(
+            3,
+            new_alloc_w,
+            new_alloc_h,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            DXGI_SWAP_CHAIN_FLAG(dx.swap_chain_flags as i32),
+        )
+        .is_err()
+    {
+        return false;
+    }
+    let Some(bufs) = wrap_dx12_backbuffers(device, sc, 3, new_alloc_w, new_alloc_h) else {
+        return false;
+    };
+    dx.backbuffers = bufs;
+    dx.alloc_w = new_alloc_w;
+    dx.alloc_h = new_alloc_h;
+    let (tex, view, bview) = create_target(device, new_alloc_w, new_alloc_h, false);
+    *target_texture = tex;
+    *target_view = view;
+    *blit_view = bview;
+    dx.blit_bg = create_blit_bind_group(device, &dx.blit_bgl, blit_view);
+    true
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn vello_context_render_ex(
     ctx: *mut VelloContext,
     scene: *mut VelloSceneHost,
@@ -545,55 +1178,162 @@ pub unsafe extern "C" fn vello_context_render_ex(
     let (Some(ctx), Some(host)) = (ctx.as_mut(), scene.as_ref()) else {
         return 0;
     };
-    if ctx.config.width == 0 || ctx.config.height == 0 {
+    if ctx.win_w == 0 || ctx.win_h == 0 {
         return 0;
     }
 
-    let surface_texture = match ctx.surface.get_current_texture() {
-        Ok(tex) => tex,
-        Err(SurfaceError::Outdated | SurfaceError::Lost) => {
-            ctx.surface.configure(&ctx.device, &ctx.config);
-            match ctx.surface.get_current_texture() {
-                Ok(tex) => tex,
-                Err(_) => return 0,
+    ctx.gpu_image_cache
+        .ensure_uploaded(&ctx.device, &ctx.queue, &mut ctx.renderer, &host.used_images);
+
+    let win_w = ctx.win_w;
+    let win_h = ctx.win_h;
+
+    match ctx.presentation {
+        #[cfg(target_os = "windows")]
+        Presentation::Dx12Native(ref mut dx) => {
+            use windows::Win32::Graphics::Dxgi::DXGI_RGBA;
+            use windows::Win32::Graphics::Dxgi::DXGI_PRESENT;
+            use windows::Win32::System::Threading::WaitForSingleObjectEx;
+
+            let Some(ref sc) = dx.swap_chain else {
+                return 0;
+            };
+            if dx.last_bg != (r, g, b) {
+                dx.last_bg = (r, g, b);
+                let _ = sc.SetBackgroundColor(&DXGI_RGBA {
+                    r: r as f32 / 255.0,
+                    g: g as f32 / 255.0,
+                    b: b as f32 / 255.0,
+                    a: 1.0,
+                });
             }
+            if let Some(waitable) = dx.waitable_handle {
+                let _ = WaitForSingleObjectEx(waitable, 100, false);
+            }
+            let idx = sc.GetCurrentBackBufferIndex() as usize;
+            if idx >= dx.backbuffers.len() {
+                return 0;
+            }
+            if ctx
+                .renderer
+                .render_to_texture(
+                    &ctx.device,
+                    &ctx.queue,
+                    &host.scene,
+                    &ctx.target_view,
+                    &RenderParams {
+                        base_color: color_rgba(r, g, b, a),
+                        width: win_w,
+                        height: win_h,
+                        antialiasing_method: AaConfig::Area,
+                    },
+                )
+                .is_err()
+            {
+                return 0;
+            }
+
+            let mut encoder = ctx
+                .device
+                .create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("Vello DX12 1:1 Blit Encoder"),
+                });
+            {
+                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("Vello DX12 1:1 Blit Pass"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &dx.backbuffers[idx].view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::DontCare(unsafe {
+                                vello::wgpu::LoadOpDontCare::enabled()
+                            }),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&dx.blit_pipeline);
+                pass.set_bind_group(0, &dx.blit_bg, &[]);
+                pass.set_viewport(0.0, 0.0, win_w as f32, win_h as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, win_w, win_h);
+                pass.draw(0..3, 0..1);
+            }
+            encoder.transition_resources(
+                std::iter::empty(),
+                std::iter::once(vello::wgpu::wgt::TextureTransition {
+                    texture: &dx.backbuffers[idx].texture,
+                    selector: None,
+                    state: vello::wgpu::wgt::TextureUses::PRESENT,
+                }),
+            );
+            ctx.queue.submit(std::iter::once(encoder.finish()));
+            let _ = sc.Present(0, DXGI_PRESENT(0));
+            1
         }
-        Err(_) => return 0,
-    };
+        Presentation::WgpuSurface(ref mut ws) => {
+            if ws.dirty {
+                ws.config.width = win_w;
+                ws.config.height = win_h;
+                ws.surface.configure(&ctx.device, &ws.config);
+                let (tex, view, bview) =
+                    create_target(&ctx.device, win_w, win_h, ws.config.format.is_srgb());
+                ctx.target_texture = tex;
+                ctx.target_view = view;
+                ctx.blit_view = bview;
+                ws.dirty = false;
+            }
+            let surface_texture = match ws.surface.get_current_texture() {
+                Ok(tex) => tex,
+                Err(SurfaceError::Outdated | SurfaceError::Lost) => {
+                    ws.surface.configure(&ctx.device, &ws.config);
+                    match ws.surface.get_current_texture() {
+                        Ok(tex) => tex,
+                        Err(_) => return 0,
+                    }
+                }
+                Err(_) => return 0,
+            };
 
-    if ctx
-        .renderer
-        .render_to_texture(
-            &ctx.device,
-            &ctx.queue,
-            &host.scene,
-            &ctx.target_view,
-            &RenderParams {
-                base_color: color_rgba(r, g, b, a),
-                width: ctx.config.width,
-                height: ctx.config.height,
-                antialiasing_method: AaConfig::Area,
-            },
-        )
-        .is_err()
-    {
-        return 0;
+            if ctx
+                .renderer
+                .render_to_texture(
+                    &ctx.device,
+                    &ctx.queue,
+                    &host.scene,
+                    &ctx.target_view,
+                    &RenderParams {
+                        base_color: color_rgba(r, g, b, a),
+                        width: win_w,
+                        height: win_h,
+                        antialiasing_method: AaConfig::Area,
+                    },
+                )
+                .is_err()
+            {
+                return 0;
+            }
+
+            let surface_view = surface_texture
+                .texture
+                .create_view(&TextureViewDescriptor::default());
+            let mut encoder = ctx
+                .device
+                .create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("Vello Blit Encoder"),
+                });
+            ws.blitter
+                .copy(&ctx.device, &mut encoder, &ctx.blit_view, &surface_view);
+
+            ctx.queue.submit(std::iter::once(encoder.finish()));
+            surface_texture.present();
+            1
+        }
     }
-
-    let surface_view = surface_texture
-        .texture
-        .create_view(&TextureViewDescriptor::default());
-    let mut encoder = ctx
-        .device
-        .create_command_encoder(&CommandEncoderDescriptor {
-            label: Some("Vello Blit Encoder"),
-        });
-    ctx.blitter
-        .copy(&ctx.device, &mut encoder, &ctx.blit_view, &surface_view);
-
-    ctx.queue.submit(std::iter::once(encoder.finish()));
-    surface_texture.present();
-    1
 }
 
 #[no_mangle]
@@ -610,14 +1350,31 @@ pub unsafe extern "C" fn vello_context_capture_rgba(
     let (Some(ctx), Some(host)) = (ctx.as_mut(), scene.as_ref()) else {
         return 0;
     };
-    let width = ctx.config.width;
-    let height = ctx.config.height;
+    let width = ctx.win_w;
+    let height = ctx.win_h;
     let needed = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4);
     if width == 0 || height == 0 || out_rgba.is_null() || out_len < needed {
         return 0;
     }
+
+    if let Presentation::WgpuSurface(ref mut ws) = ctx.presentation {
+        if ws.dirty {
+            ws.config.width = width;
+            ws.config.height = height;
+            ws.surface.configure(&ctx.device, &ws.config);
+            let (tex, view, bview) =
+                create_target(&ctx.device, width, height, ws.config.format.is_srgb());
+            ctx.target_texture = tex;
+            ctx.target_view = view;
+            ctx.blit_view = bview;
+            ws.dirty = false;
+        }
+    }
+
+    ctx.gpu_image_cache
+        .ensure_uploaded(&ctx.device, &ctx.queue, &mut ctx.renderer, &host.used_images);
 
     if ctx
         .renderer
@@ -714,16 +1471,32 @@ pub unsafe extern "C" fn vello_context_resize(ctx: *mut VelloContext, width: u32
         if width == 0 || height == 0 {
             return;
         }
-        if ctx.config.width == width && ctx.config.height == height {
+        if ctx.win_w == width && ctx.win_h == height {
             return;
         }
-        ctx.config.width = width;
-        ctx.config.height = height;
-        ctx.surface.configure(&ctx.device, &ctx.config);
-        let (tex, view, blit_view) = create_target(&ctx.device, width, height, ctx.config.format.is_srgb());
-        ctx.target_texture = tex;
-        ctx.target_view = view;
-        ctx.blit_view = blit_view;
+        ctx.win_w = width;
+        ctx.win_h = height;
+        match ctx.presentation {
+            #[cfg(target_os = "windows")]
+            Presentation::Dx12Native(ref mut dx) => {
+                if width > dx.alloc_w || height > dx.alloc_h {
+                    let new_w = bucket_dim(width, dx.max_dim);
+                    let new_h = bucket_dim(height, dx.max_dim);
+                    let _ = dx_resize_buffers(
+                        &ctx.device,
+                        dx,
+                        &mut ctx.target_texture,
+                        &mut ctx.target_view,
+                        &mut ctx.blit_view,
+                        new_w,
+                        new_h,
+                    );
+                }
+            }
+            Presentation::WgpuSurface(ref mut ws) => {
+                ws.dirty = true;
+            }
+        }
     }
 }
 
@@ -734,6 +1507,8 @@ pub unsafe extern "C" fn vello_scene_new() -> *mut VelloSceneHost {
         path: BezPath::new(),
         transform: Affine::IDENTITY,
         glyph_scratch: Vec::with_capacity(128),
+        used_images: Vec::with_capacity(16),
+        used_image_ids: Vec::with_capacity(16),
     }))
 }
 
@@ -750,6 +1525,8 @@ pub unsafe extern "C" fn vello_scene_reset(scene: *mut VelloSceneHost) {
         host.scene.reset();
         host.path.truncate(0);
         host.transform = Affine::IDENTITY;
+        host.used_images.clear();
+        host.used_image_ids.clear();
     }
 }
 
@@ -1322,11 +2099,25 @@ pub unsafe extern "C" fn vello_scene_draw_image_ex(
         .saturating_mul(4);
     let slice = std::slice::from_raw_parts(pixels, nbytes);
     let image = cached_image(src_w, src_h, slice);
+    let img_id = image.data.id();
+    if !host.used_image_ids.contains(&img_id) {
+        host.used_image_ids.push(img_id);
+        host.used_images.push(image.clone());
+    }
 
-    let iq = match quality {
-        0 => ImageQuality::Low,
-        2 => ImageQuality::High,
-        _ => ImageQuality::Medium,
+    let iq = if (fit_mode == 3 || fit_mode == 4)
+        && (tile_scale - 1.0).abs() < 1e-3
+        && quality <= 1
+        && x.fract().abs() < 0.01
+        && y.fract().abs() < 0.01
+    {
+        ImageQuality::Low
+    } else {
+        match quality {
+            0 => ImageQuality::Low,
+            2 => ImageQuality::High,
+            _ => ImageQuality::Medium,
+        }
     };
     let extend = match fit_mode {
         3 => Extend::Repeat,
@@ -1461,12 +2252,19 @@ fn shape_text_into_scratch(
     cached: &CachedFont,
     font_index: u32,
     font_size: f32,
+    weight: f32,
     text: &str,
     out: Option<&mut Vec<Glyph>>,
 ) -> f32 {
     let size_px = font_size.max(1.0);
+    let use_bold = weight >= 550.0 && !cached.bold_coords_i16.is_empty();
     if cached.units_per_em > 0.0 && text.is_ascii() {
         let scale = size_px / cached.units_per_em;
+        let advs = if use_bold {
+            &cached.bold_ascii_advances
+        } else {
+            &cached.ascii_advances
+        };
         let mut pen_x = 0.0f32;
         if let Some(buf) = out {
             buf.clear();
@@ -1481,7 +2279,7 @@ fn shape_text_into_scratch(
                     x: pen_x,
                     y: 0.0,
                 });
-                pen_x += cached.ascii_advances[b as usize] * scale;
+                pen_x += advs[b as usize] * scale;
             }
         } else {
             for &b in text.as_bytes() {
@@ -1489,7 +2287,7 @@ fn shape_text_into_scratch(
                 if gid == 0 && b != b' ' {
                     continue;
                 }
-                pen_x += cached.ascii_advances[b as usize] * scale;
+                pen_x += advs[b as usize] * scale;
             }
         }
         return pen_x;
@@ -1502,7 +2300,12 @@ fn shape_text_into_scratch(
     use skrifa::MetadataProvider;
     let size = Size::new(size_px);
     let charmap = font_ref.charmap();
-    let metrics = font_ref.glyph_metrics(size, LocationRef::default());
+    let loc = if use_bold {
+        LocationRef::new(&cached.bold_location)
+    } else {
+        LocationRef::default()
+    };
+    let metrics = font_ref.glyph_metrics(size, loc);
     let mut pen_x = 0.0f32;
     if let Some(buf) = out {
         buf.clear();
@@ -1529,15 +2332,15 @@ fn shape_text_into_scratch(
     pen_x
 }
 
-/// Shape UTF-8 (simple LTR cmap + advances via skrifa / CachedFont) and draw outline glyphs.
-/// Returns the advance width in pixels, or 0 on failure / empty text.
+/// Shape UTF-8 with optional variable-font weight (`>= 550.0` selects `wght` bold axis if present).
 #[no_mangle]
-pub unsafe extern "C" fn vello_scene_draw_text(
+pub unsafe extern "C" fn vello_scene_draw_text_ex(
     scene: *mut VelloSceneHost,
     font_bytes: *const u8,
     font_len: usize,
     font_index: u32,
     font_size: f32,
+    weight: f32,
     tx: f64,
     ty: f64,
     r: u8,
@@ -1565,20 +2368,71 @@ pub unsafe extern "C" fn vello_scene_draw_text(
         &cached,
         font_index,
         font_size,
+        weight,
         text,
         Some(&mut host.glyph_scratch),
     );
     if host.glyph_scratch.is_empty() {
         return 0.0;
     }
-    host.scene
+    let mut builder = host
+        .scene
         .draw_glyphs(&cached.font_data)
         .font_size(font_size.max(1.0))
         .hint(true)
         .transform(host.transform * Affine::translate((tx, ty)))
-        .brush(color_rgba(r, g, b, a))
-        .draw(Fill::NonZero, host.glyph_scratch.iter().copied());
+        .brush(color_rgba(r, g, b, a));
+    if weight >= 550.0 && !cached.bold_coords_i16.is_empty() {
+        builder = builder.normalized_coords(&cached.bold_coords_i16);
+    }
+    builder.draw(Fill::NonZero, host.glyph_scratch.iter().copied());
     pen_x
+}
+
+/// Shape UTF-8 (simple LTR cmap + advances via skrifa / CachedFont) and draw outline glyphs.
+/// Returns the advance width in pixels, or 0 on failure / empty text.
+#[no_mangle]
+pub unsafe extern "C" fn vello_scene_draw_text(
+    scene: *mut VelloSceneHost,
+    font_bytes: *const u8,
+    font_len: usize,
+    font_index: u32,
+    font_size: f32,
+    tx: f64,
+    ty: f64,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+    text_utf8: *const u8,
+    text_len: usize,
+) -> f32 {
+    vello_scene_draw_text_ex(
+        scene, font_bytes, font_len, font_index, font_size, 400.0, tx, ty, r, g, b, a, text_utf8,
+        text_len,
+    )
+}
+
+/// Measure UTF-8 advance width with optional variable-font weight.
+#[no_mangle]
+pub unsafe extern "C" fn vello_measure_text_ex(
+    font_bytes: *const u8,
+    font_len: usize,
+    font_index: u32,
+    font_size: f32,
+    weight: f32,
+    text_utf8: *const u8,
+    text_len: usize,
+) -> f32 {
+    if font_bytes.is_null() || font_len == 0 || text_utf8.is_null() || text_len == 0 {
+        return 0.0;
+    }
+    let text_bytes = std::slice::from_raw_parts(text_utf8, text_len);
+    let Ok(text) = std::str::from_utf8(text_bytes) else {
+        return 0.0;
+    };
+    let cached = cached_font(font_bytes, font_len, font_index);
+    shape_text_into_scratch(&cached, font_index, font_size, weight, text, None)
 }
 
 /// Measure UTF-8 advance width without recording into the scene.
@@ -1591,15 +2445,7 @@ pub unsafe extern "C" fn vello_measure_text(
     text_utf8: *const u8,
     text_len: usize,
 ) -> f32 {
-    if font_bytes.is_null() || font_len == 0 || text_utf8.is_null() || text_len == 0 {
-        return 0.0;
-    }
-    let text_bytes = std::slice::from_raw_parts(text_utf8, text_len);
-    let Ok(text) = std::str::from_utf8(text_bytes) else {
-        return 0.0;
-    };
-    let cached = cached_font(font_bytes, font_len, font_index);
-    shape_text_into_scratch(&cached, font_index, font_size, text, None)
+    vello_measure_text_ex(font_bytes, font_len, font_index, font_size, 400.0, text_utf8, text_len)
 }
 
 #[cfg(test)]

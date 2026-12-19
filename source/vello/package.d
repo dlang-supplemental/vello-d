@@ -115,6 +115,18 @@ class Context {
             vello_context_resize(_handle, width, height);
     }
 
+    /// Sync the swapchain background color (used for zero-stretch, zero-FOUC resize).
+    void setBackgroundColor(ubyte r, ubyte g, ubyte b) {
+        if (_handle)
+            vello_context_set_background_color(_handle, r, g, b);
+    }
+
+    /// Shrink oversized bucketed resize buffers back toward the current window size.
+    void trim() {
+        if (_handle)
+            vello_context_trim(_handle);
+    }
+
     @property VelloContext* handle() { return _handle; }
 }
 
@@ -288,12 +300,14 @@ class Scene {
     }
 
     /// UTF-8 LTR text via skrifa cmap; returns advance width in pixels.
+    /// When `bold` is true and the font exposes a variable `wght` axis, applies bold weight.
     float drawText(const(ubyte)[] fontBytes, uint fontIndex, float fontSize,
-            double tx, double ty, ubyte r, ubyte g, ubyte b, ubyte a, const(char)[] text) {
+            double tx, double ty, ubyte r, ubyte g, ubyte b, ubyte a, const(char)[] text, bool bold = false) {
         if (!fontBytes.length || !text.length)
             return 0;
-        return vello_scene_draw_text(_handle, fontBytes.ptr, fontBytes.length, fontIndex,
-            fontSize, tx, ty, r, g, b, a, cast(const(ubyte)*) text.ptr, text.length);
+        return vello_scene_draw_text_ex(_handle, fontBytes.ptr, fontBytes.length, fontIndex,
+            fontSize, bold ? 650.0f : 400.0f, tx, ty, r, g, b, a,
+            cast(const(ubyte)*) text.ptr, text.length);
     }
 
     @property VelloScene* handle() { return _handle; }

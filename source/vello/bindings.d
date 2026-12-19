@@ -41,6 +41,8 @@ extern (C) {
         ubyte* outRgba, size_t outLen
     );
     void vello_context_resize(VelloContext* ctx, uint width, uint height);
+    void vello_context_set_background_color(VelloContext* ctx, ubyte r, ubyte g, ubyte b);
+    void vello_context_trim(VelloContext* ctx);
 
     VelloScene* vello_scene_new();
     void vello_scene_free(VelloScene* scene);
@@ -155,12 +157,28 @@ extern (C) {
         const(VelloGlyph)* glyphs, size_t glyphCount
     );
 
+    /// Shape UTF-8 (LTR cmap) and draw with optional variable-font weight; returns advance width in px.
+    float vello_scene_draw_text_ex(
+        VelloScene* scene,
+        const(ubyte)* fontBytes, size_t fontLen, uint fontIndex,
+        float fontSize, float weight, double tx, double ty,
+        ubyte r, ubyte g, ubyte b, ubyte a,
+        const(ubyte)* textUtf8, size_t textLen
+    );
+
     /// Shape UTF-8 (LTR cmap) and draw; returns advance width in px.
     float vello_scene_draw_text(
         VelloScene* scene,
         const(ubyte)* fontBytes, size_t fontLen, uint fontIndex,
         float fontSize, double tx, double ty,
         ubyte r, ubyte g, ubyte b, ubyte a,
+        const(ubyte)* textUtf8, size_t textLen
+    );
+
+    /// Advance width only with optional variable-font weight (no scene recording).
+    float vello_measure_text_ex(
+        const(ubyte)* fontBytes, size_t fontLen, uint fontIndex,
+        float fontSize, float weight,
         const(ubyte)* textUtf8, size_t textLen
     );
 

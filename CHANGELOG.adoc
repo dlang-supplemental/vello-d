@@ -2,6 +2,14 @@
 
 See also the link:https://dlang-supplemental.github.io/docs/home/changelog/[dlang-supplemental Docs Hub Changelog].
 
+== 2026-12-19 — Native DX12 zero-stretch swapchain, GPU image cache & variable bold (0.1.7)
+
+- Windows DX12 native `IDXGISwapChain3` presentation with `DXGI_SCALING_NONE`, `DXGI_SWAP_EFFECT_FLIP_DISCARD`, 3 backbuffers, `SetBackgroundColor` synced to clear color, 256px-bucketed allocation (zero `ResizeBuffers` / GPU stalls during resize drags), and 1:1 `textureLoad` viewport/scissor blit pipeline with `TextureUses::PRESENT` barrier.
+- Added `vello_context_set_background_color` and `vello_context_trim` (`Context.setBackgroundColor`, `Context.trim`).
+- Added per-context GPU-resident `GpuImageCache` via `Renderer::override_image`, premultiplied RGBA8 upload-once caching, and `ImageQuality::Low` fast path for 1:1 aligned tiled images.
+- Added variable font `wght` bold axis support via `skrifa` + `DrawGlyphs::normalized_coords` (`vello_scene_draw_text_ex`, `vello_measure_text_ex`, `Scene.drawText(..., bool bold = false)`).
+- Upgraded fallback `wgpu::Surface` path to triple-buffering (`desired_maximum_frame_latency = 2`) with deferred `surface.configure` on render.
+
 == 2026-12-19 — Fix double-sRGB gamma washout on Vulkan/sRGB swapchains (0.1.6)
 
 - Added `select_surface_format` preferring `Bgra8Unorm` / `Rgba8Unorm` over `*Srgb` swapchains so Vello's sRGB-encoded `Rgba8Unorm` target texture blits 1:1 without applying gamma twice (which made both light and dark UI look washed/grey).
