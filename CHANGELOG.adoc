@@ -2,6 +2,12 @@
 
 See also the link:https://dlang-supplemental.github.io/docs/home/changelog/[dlang-supplemental Docs Hub Changelog].
 
+== 2026-12-19 — Fix double-sRGB gamma washout on Vulkan/sRGB swapchains (0.1.6)
+
+- Added `select_surface_format` preferring `Bgra8Unorm` / `Rgba8Unorm` over `*Srgb` swapchains so Vello's sRGB-encoded `Rgba8Unorm` target texture blits 1:1 without applying gamma twice (which made both light and dark UI look washed/grey).
+- Added `blit_view` (`Rgba8UnormSrgb` view when the surface is `*Srgb`) so drivers offering only sRGB swapchains decode sRGB→linear on sample before hardware linear→sRGB encode.
+- Added unit test `select_surface_format_prefers_unorm_over_srgb`.
+
 == 2026-12-18 — Image cache, ASCII glyph fast path, Vulkan/DX12 blitter, rounded/gradient/fit C ABI (0.1.5)
 
 - Added `CachedFont` ASCII glyph/advance lookup + scratch buffer on `VelloSceneHost` for zero-alloc text shaping.

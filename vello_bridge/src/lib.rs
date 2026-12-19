@@ -229,6 +229,7 @@ pub struct VelloContext {
     pub config: SurfaceConfiguration,
     pub target_texture: Texture,
     pub target_view: TextureView,
+    pub blit_view: TextureView,
     pub blitter: TextureBlitter,
     pub readback_buf: Option<Buffer>,
     pub readback_size: u64,
@@ -260,6 +261,20 @@ fn backend_mask(backend: VelloBackend) -> Backends {
         VelloBackend::Gl => Backends::GL,
         VelloBackend::BrowserWebGpu => Backends::BROWSER_WEBGPU,
     }
+}
+
+/// Prefer non-sRGB swapchain formats so Vello's sRGB-encoded `Rgba8Unorm` target blits 1:1
+/// without hardware double-gamma encoding.
+fn select_surface_format(formats: &[TextureFormat]) -> TextureFormat {
+    [
+        TextureFormat::Bgra8Unorm,
+        TextureFormat::Rgba8Unorm,
+        TextureFormat::Bgra8UnormSrgb,
+        TextureFormat::Rgba8UnormSrgb,
+    ]
+    .into_iter()
+    .find(|f| formats.contains(f))
+    .unwrap_or(formats[0])
 }
 
 unsafe fn try_init_context(
@@ -302,17 +317,7 @@ unsafe fn try_init_context(
     if caps.formats.is_empty() {
         return None;
     }
-    let mut format = caps.formats[0];
-    for f in &caps.formats {
-        if *f == TextureFormat::Bgra8Unorm
-            || *f == TextureFormat::Rgba8Unorm
-            || *f == TextureFormat::Bgra8UnormSrgb
-            || *f == TextureFormat::Rgba8UnormSrgb
-        {
-            format = *f;
-            break;
-        }
-    }
+    let format = select_surface_format(&caps.formats);
 
     let present_mode = [PresentMode::Mailbox, PresentMode::AutoNoVsync, PresentMode::Fifo]
         .into_iter()
@@ -331,7 +336,7 @@ unsafe fn try_init_context(
     };
     surface.configure(&device, &config);
 
-    let (target_texture, target_view) = create_target(&device, width, height);
+    let (target_texture, target_view, blit_view) = create_target(&device, width, height, format.is_srgb());
     let blitter = TextureBlitter::new(&device, format);
     let renderer = Renderer::new(
         &device,
@@ -353,6 +358,7 @@ unsafe fn try_init_context(
         config,
         target_texture,
         target_view,
+        blit_view,
         blitter,
         readback_buf: None,
         readback_size: 0,
@@ -384,7 +390,12 @@ unsafe fn context_from_raw_handles(
     }
 }
 
-fn create_target(device: &Device, width: u32, height: u32) -> (Texture, TextureView) {
+fn create_target(
+    device: &Device,
+    width: u32,
+    height: u32,
+    surface_is_srgb: bool,
+) -> (Texture, TextureView, TextureView) {
     let tex = device.create_texture(&TextureDescriptor {
         label: Some("Vello Target Texture"),
         size: Extent3d {
@@ -399,10 +410,18 @@ fn create_target(device: &Device, width: u32, height: u32) -> (Texture, TextureV
         usage: TextureUsages::STORAGE_BINDING
             | TextureUsages::TEXTURE_BINDING
             | TextureUsages::COPY_SRC,
-        view_formats: &[],
+        view_formats: &[TextureFormat::Rgba8UnormSrgb],
     });
-    let view = tex.create_view(&TextureViewDescriptor::default());
-    (tex, view)
+    let target_view = tex.create_view(&TextureViewDescriptor::default());
+    let blit_view = if surface_is_srgb {
+        tex.create_view(&TextureViewDescriptor {
+            format: Some(TextureFormat::Rgba8UnormSrgb),
+            ..Default::default()
+        })
+    } else {
+        tex.create_view(&TextureViewDescriptor::default())
+    };
+    (tex, target_view, blit_view)
 }
 
 #[no_mangle]
@@ -570,7 +589,7 @@ pub unsafe extern "C" fn vello_context_render_ex(
             label: Some("Vello Blit Encoder"),
         });
     ctx.blitter
-        .copy(&ctx.device, &mut encoder, &ctx.target_view, &surface_view);
+        .copy(&ctx.device, &mut encoder, &ctx.blit_view, &surface_view);
 
     ctx.queue.submit(std::iter::once(encoder.finish()));
     surface_texture.present();
@@ -701,9 +720,10 @@ pub unsafe extern "C" fn vello_context_resize(ctx: *mut VelloContext, width: u32
         ctx.config.width = width;
         ctx.config.height = height;
         ctx.surface.configure(&ctx.device, &ctx.config);
-        let (tex, view) = create_target(&ctx.device, width, height);
+        let (tex, view, blit_view) = create_target(&ctx.device, width, height, ctx.config.format.is_srgb());
         ctx.target_texture = tex;
         ctx.target_view = view;
+        ctx.blit_view = blit_view;
     }
 }
 
@@ -1649,5 +1669,21 @@ mod tests {
             vello_scene_stroke_circle(scene, 40.0, 40.0, 12.0, 2.0, 255, 0, 0, 255);
             vello_scene_free(scene);
         }
+    }
+
+    #[test]
+    fn select_surface_format_prefers_unorm_over_srgb() {
+        assert_eq!(
+            select_surface_format(&[TextureFormat::Bgra8UnormSrgb, TextureFormat::Bgra8Unorm]),
+            TextureFormat::Bgra8Unorm
+        );
+        assert_eq!(
+            select_surface_format(&[TextureFormat::Rgba8UnormSrgb, TextureFormat::Rgba8Unorm]),
+            TextureFormat::Rgba8Unorm
+        );
+        assert_eq!(
+            select_surface_format(&[TextureFormat::Bgra8UnormSrgb, TextureFormat::Rgba8UnormSrgb]),
+            TextureFormat::Bgra8UnormSrgb
+        );
     }
 }
