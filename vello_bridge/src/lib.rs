@@ -18,7 +18,6 @@ use vello::peniko::{
     Blob, Brush, Color, Extend, Fill, FontData, Gradient, ImageAlphaType, ImageBrush, ImageData,
     ImageFormat, ImageQuality,
 };
-use vello::wgpu::util::TextureBlitter;
 use vello::wgpu::{
     Backends, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, Buffer,
@@ -515,7 +514,12 @@ struct Dx12NativePresentation {
 struct WgpuSurfacePresentation {
     surface: Surface<'static>,
     config: SurfaceConfiguration,
-    blitter: TextureBlitter,
+    blit_bgl: BindGroupLayout,
+    blit_pipeline: RenderPipeline,
+    blit_bg: BindGroup,
+    alloc_w: u32,
+    alloc_h: u32,
+    max_dim: u32,
     dirty: bool,
 }
 
@@ -862,8 +866,13 @@ unsafe fn try_init_context(
     };
     surface.configure(&device, &config);
 
-    let (target_texture, target_view, blit_view) = create_target(&device, width, height, format.is_srgb());
-    let blitter = TextureBlitter::new(&device, format);
+    let max_dim = device.limits().max_texture_dimension_2d.max(1);
+    let alloc_w = bucket_dim(width, max_dim);
+    let alloc_h = bucket_dim(height, max_dim);
+    let (target_texture, target_view, blit_view) =
+        create_target(&device, alloc_w, alloc_h, format.is_srgb());
+    let (blit_bgl, blit_pipeline) = create_blit_pipeline(&device, format);
+    let blit_bg = create_blit_bind_group(&device, &blit_bgl, &blit_view);
     let renderer = Renderer::new(
         &device,
         RendererOptions {
@@ -888,7 +897,12 @@ unsafe fn try_init_context(
         presentation: Presentation::WgpuSurface(WgpuSurfacePresentation {
             surface,
             config,
-            blitter,
+            blit_bgl,
+            blit_pipeline,
+            blit_bg,
+            alloc_w,
+            alloc_h,
+            max_dim,
             dirty: false,
         }),
         gpu_image_cache: GpuImageCache::new(),
@@ -1101,26 +1115,44 @@ pub unsafe extern "C" fn vello_context_set_background_color(
 
 #[no_mangle]
 pub unsafe extern "C" fn vello_context_trim(ctx: *mut VelloContext) {
-    #[cfg(target_os = "windows")]
     if let Some(ctx) = ctx.as_mut() {
-        if let Presentation::Dx12Native(ref mut dx) = ctx.presentation {
-            let want_w = bucket_dim(ctx.win_w, dx.max_dim);
-            let want_h = bucket_dim(ctx.win_h, dx.max_dim);
-            if dx.alloc_w > want_w.saturating_add(256) || dx.alloc_h > want_h.saturating_add(256) {
-                let _ = dx_resize_buffers(
-                    &ctx.device,
-                    dx,
-                    &mut ctx.target_texture,
-                    &mut ctx.target_view,
-                    &mut ctx.blit_view,
-                    want_w,
-                    want_h,
-                );
+        match ctx.presentation {
+            #[cfg(target_os = "windows")]
+            Presentation::Dx12Native(ref mut dx) => {
+                let want_w = bucket_dim(ctx.win_w, dx.max_dim);
+                let want_h = bucket_dim(ctx.win_h, dx.max_dim);
+                if dx.alloc_w > want_w.saturating_add(256)
+                    || dx.alloc_h > want_h.saturating_add(256)
+                {
+                    let _ = dx_resize_buffers(
+                        &ctx.device,
+                        dx,
+                        &mut ctx.target_texture,
+                        &mut ctx.target_view,
+                        &mut ctx.blit_view,
+                        want_w,
+                        want_h,
+                    );
+                }
+            }
+            Presentation::WgpuSurface(ref mut ws) => {
+                let want_w = bucket_dim(ctx.win_w, ws.max_dim);
+                let want_h = bucket_dim(ctx.win_h, ws.max_dim);
+                if ws.alloc_w > want_w.saturating_add(256)
+                    || ws.alloc_h > want_h.saturating_add(256)
+                {
+                    let (tex, view, bview) =
+                        create_target(&ctx.device, want_w, want_h, ws.config.format.is_srgb());
+                    ctx.target_texture = tex;
+                    ctx.target_view = view;
+                    ctx.blit_view = bview;
+                    ws.blit_bg = create_blit_bind_group(&ctx.device, &ws.blit_bgl, &ctx.blit_view);
+                    ws.alloc_w = want_w;
+                    ws.alloc_h = want_h;
+                }
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
-    let _ = ctx;
 }
 
 #[cfg(target_os = "windows")]
@@ -1280,11 +1312,18 @@ pub unsafe extern "C" fn vello_context_render_ex(
                 ws.config.width = win_w;
                 ws.config.height = win_h;
                 ws.surface.configure(&ctx.device, &ws.config);
-                let (tex, view, bview) =
-                    create_target(&ctx.device, win_w, win_h, ws.config.format.is_srgb());
-                ctx.target_texture = tex;
-                ctx.target_view = view;
-                ctx.blit_view = bview;
+                if win_w > ws.alloc_w || win_h > ws.alloc_h {
+                    let new_w = bucket_dim(win_w, ws.max_dim);
+                    let new_h = bucket_dim(win_h, ws.max_dim);
+                    let (tex, view, bview) =
+                        create_target(&ctx.device, new_w, new_h, ws.config.format.is_srgb());
+                    ctx.target_texture = tex;
+                    ctx.target_view = view;
+                    ctx.blit_view = bview;
+                    ws.blit_bg = create_blit_bind_group(&ctx.device, &ws.blit_bgl, &ctx.blit_view);
+                    ws.alloc_w = new_w;
+                    ws.alloc_h = new_h;
+                }
                 ws.dirty = false;
             }
             let surface_texture = match ws.surface.get_current_texture() {
@@ -1324,10 +1363,33 @@ pub unsafe extern "C" fn vello_context_render_ex(
             let mut encoder = ctx
                 .device
                 .create_command_encoder(&CommandEncoderDescriptor {
-                    label: Some("Vello Blit Encoder"),
+                    label: Some("Vello 1:1 Blit Encoder"),
                 });
-            ws.blitter
-                .copy(&ctx.device, &mut encoder, &ctx.blit_view, &surface_view);
+            {
+                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("Vello 1:1 Blit Pass"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &surface_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations {
+                            load: LoadOp::DontCare(unsafe {
+                                vello::wgpu::LoadOpDontCare::enabled()
+                            }),
+                            store: StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&ws.blit_pipeline);
+                pass.set_bind_group(0, &ws.blit_bg, &[]);
+                pass.set_viewport(0.0, 0.0, win_w as f32, win_h as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, 0, win_w, win_h);
+                pass.draw(0..3, 0..1);
+            }
 
             ctx.queue.submit(std::iter::once(encoder.finish()));
             surface_texture.present();
@@ -1364,11 +1426,18 @@ pub unsafe extern "C" fn vello_context_capture_rgba(
             ws.config.width = width;
             ws.config.height = height;
             ws.surface.configure(&ctx.device, &ws.config);
-            let (tex, view, bview) =
-                create_target(&ctx.device, width, height, ws.config.format.is_srgb());
-            ctx.target_texture = tex;
-            ctx.target_view = view;
-            ctx.blit_view = bview;
+            if width > ws.alloc_w || height > ws.alloc_h {
+                let new_w = bucket_dim(width, ws.max_dim);
+                let new_h = bucket_dim(height, ws.max_dim);
+                let (tex, view, bview) =
+                    create_target(&ctx.device, new_w, new_h, ws.config.format.is_srgb());
+                ctx.target_texture = tex;
+                ctx.target_view = view;
+                ctx.blit_view = bview;
+                ws.blit_bg = create_blit_bind_group(&ctx.device, &ws.blit_bgl, &ctx.blit_view);
+                ws.alloc_w = new_w;
+                ws.alloc_h = new_h;
+            }
             ws.dirty = false;
         }
     }

@@ -2,6 +2,10 @@
 
 See also the link:https://dlang-supplemental.github.io/docs/home/changelog/[dlang-supplemental Docs Hub Changelog].
 
+== 2026-12-20 — Cross-platform bucketed targets & 1:1 blit for Vulkan/Metal (0.1.8)
+
+- Extended 256px-bucketed `target_texture` allocation, `vello_context_trim` shrinking, and the 1:1 `textureLoad` viewport/scissor WGSL blit pass to `WgpuSurfacePresentation` (Linux Vulkan, macOS Metal, and fallback), matching Windows DX12 resize behavior without compute render-target reallocations while dragging.
+
 == 2026-12-19 — Native DX12 zero-stretch swapchain, GPU image cache & variable bold (0.1.7)
 
 - Windows DX12 native `IDXGISwapChain3` presentation with `DXGI_SCALING_NONE`, `DXGI_SWAP_EFFECT_FLIP_DISCARD`, 3 backbuffers, `SetBackgroundColor` synced to clear color, 256px-bucketed allocation (zero `ResizeBuffers` / GPU stalls during resize drags), and 1:1 `textureLoad` viewport/scissor blit pipeline with `TextureUses::PRESENT` barrier.
